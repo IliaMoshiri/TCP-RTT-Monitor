@@ -1,5 +1,6 @@
 import socket
 import argparse
+import time
 
 from collections import deque
 from protocol import MessageBuffer, BUFFER_SIZE, send_message
@@ -7,16 +8,33 @@ from protocol import MessageBuffer, BUFFER_SIZE, send_message
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 5000
+DEFAULT_WINDOW = 4
+DEFAULT_TIMEOUT = 5.0
 
 
 class TCPClient:
 
-    def __init__(self, sock, client_id):
+    def __init__(
+        self,
+        sock,
+        client_id,
+        window_size=DEFAULT_WINDOW
+    ):
         self.sock = sock
         self.client_id = client_id
+        self.window_size = window_size
         self.session_id = None
+
         self.buffer = MessageBuffer()
         self.messages = deque()
+
+        self.pending = {}
+        self.completed = set()
+        self.failed = set()
+        self.rtt_samples = {}
+
+        self.max_pending = 0
+        self.total_runtime = 0
 
     def receive_message(self):
         """Receive one complete protocol message."""
@@ -59,46 +77,180 @@ class TCPClient:
 
         print(f"[CONNECTED] Client: {self.client_id}")
         print(f"[SESSION] {self.session_id}")
+        print(f"[WINDOW] {self.window_size}")
 
     def send_ping(self, sequence):
-        """Send a PING and wait for its matching PONG."""
+        """Send a PING and register its pending state."""
+
+        if len(self.pending) >= self.window_size:
+            raise ValueError("Transmission window is full.")
 
         attempt = 1
+        sent_at = time.perf_counter()
 
         send_message(
             self.sock,
             f"PING {sequence} {attempt}"
         )
 
-        print(f"[SENT] PING {sequence} {attempt}")
+        self.pending[sequence] = {
+            "attempt": attempt,
+            "sent_at": sent_at,
+            "deadline": sent_at + DEFAULT_TIMEOUT
+        }
 
-        while True:
-            response = self.receive_message()
+        self.max_pending = max(
+            self.max_pending,
+            len(self.pending)
+        )
 
-            if response is None:
-                print("[WARNING] Invalid encoding.")
-                continue
+        print(
+            f"[SENT] PING {sequence} {attempt} | "
+            f"Pending: {len(self.pending)}/{self.window_size}"
+        )
 
-            parts = response.split()
+    def process_response(self, response):
+        """Match a PONG with its pending request."""
 
-            if parts and parts[0] == "ERROR":
-                raise ValueError(response)
+        if response is None:
+            print("[WARNING] Invalid encoding.")
+            return
 
-            if parts == ["PONG", str(sequence), str(attempt)]:
-                print(f"[RECEIVED] {response}")
+        parts = response.split()
+
+        if parts and parts[0] == "ERROR":
+            raise ValueError(response)
+
+        if len(parts) != 3 or parts[0] != "PONG":
+            print(f"[IGNORED] {response}")
+            return
+
+        try:
+            sequence = int(parts[1])
+            attempt = int(parts[2])
+
+        except ValueError:
+            print(f"[IGNORED] {response}")
+            return
+
+        if sequence not in self.pending:
+            print(f"[IGNORED] {response}")
+            return
+
+        request = self.pending[sequence]
+
+        if attempt != request["attempt"]:
+            print(f"[IGNORED] {response}")
+            return
+
+        received_at = time.perf_counter()
+
+        if received_at >= request["deadline"]:
+            print(f"[LATE] {response}")
+            return
+
+        rtt = (
+            received_at - request["sent_at"]
+        ) * 1000
+
+        self.rtt_samples[sequence] = rtt
+        self.completed.add(sequence)
+
+        del self.pending[sequence]
+
+        print(
+            f"[RECEIVED] {response} | "
+            f"RTT: {rtt:.2f} ms | "
+            f"Pending: {len(self.pending)}/{self.window_size}"
+        )
+
+    def check_timeouts(self):
+        """Finalize requests whose deadlines have expired."""
+
+        now = time.perf_counter()
+
+        expired = [
+            sequence
+            for sequence, request in self.pending.items()
+            if now >= request["deadline"]
+        ]
+
+        for sequence in expired:
+            del self.pending[sequence]
+            self.failed.add(sequence)
+
+            print(f"[TIMEOUT] PING {sequence}")
+
+    def wait_for_response(self):
+        """Wait until a response or the nearest deadline."""
+
+        if not self.messages:
+            nearest_deadline = min(
+                request["deadline"]
+                for request in self.pending.values()
+            )
+
+            remaining = (
+                nearest_deadline - time.perf_counter()
+            )
+
+            if remaining <= 0:
                 return
 
-            print(f"[IGNORED] {response}")
+            self.sock.settimeout(remaining)
+
+        try:
+            response = self.receive_message()
+            self.process_response(response)
+
+        except socket.timeout:
+            pass
 
     def run(self, total_pings):
-        """Execute a complete basic ping-pong session."""
+        """Execute a window-based ping-pong session."""
 
         self.handshake()
 
-        for sequence in range(1, total_pings + 1):
-            self.send_ping(sequence)
+        start = time.perf_counter()
+        next_sequence = 1
 
-        print(f"[COMPLETED] {total_pings} requests.")
+        while next_sequence <= total_pings or self.pending:
+
+            self.check_timeouts()
+
+            # Fill available window slots.
+            while (
+                next_sequence <= total_pings
+                and len(self.pending) < self.window_size
+            ):
+                self.send_ping(next_sequence)
+                next_sequence += 1
+
+            # Receive a response or wait for a timeout.
+            if self.pending:
+                self.wait_for_response()
+
+        self.total_runtime = time.perf_counter() - start
+
+        self.print_summary(total_pings)
+
+    def print_summary(self, total_pings):
+        """Print basic session results."""
+
+        print("\n--- Session Summary ---")
+        print(f"Total requests: {total_pings}")
+        print(f"Successful: {len(self.completed)}")
+        print(f"Failed: {len(self.failed)}")
+        print(f"Maximum pending: {self.max_pending}")
+        print(f"Runtime: {self.total_runtime:.3f} s")
+
+        if self.rtt_samples:
+            average = (
+                sum(self.rtt_samples.values())
+                / len(self.rtt_samples)
+            )
+
+            print(f"Average RTT: {average:.2f} ms")
 
 
 def main():
@@ -108,8 +260,23 @@ def main():
 
     parser.add_argument("client_id")
     parser.add_argument("total_pings", type=int)
-    parser.add_argument("--host", default=DEFAULT_HOST)
-    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+
+    parser.add_argument(
+        "--host",
+        default=DEFAULT_HOST
+    )
+
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=DEFAULT_PORT
+    )
+
+    parser.add_argument(
+        "--window",
+        type=int,
+        default=DEFAULT_WINDOW
+    )
 
     args = parser.parse_args()
 
@@ -121,6 +288,9 @@ def main():
     if args.total_pings < 20:
         parser.error("At least 20 PING requests are required.")
 
+    if args.window < 1:
+        parser.error("Window size must be at least 1.")
+
     if not 1 <= args.port <= 65535:
         parser.error("Port must be between 1 and 65535.")
 
@@ -130,10 +300,15 @@ def main():
             socket.SOCK_STREAM
         ) as sock:
 
-            sock.settimeout(5)
+            sock.settimeout(DEFAULT_TIMEOUT)
             sock.connect((args.host, args.port))
 
-            client = TCPClient(sock, args.client_id)
+            client = TCPClient(
+                sock,
+                args.client_id,
+                args.window
+            )
+
             client.run(args.total_pings)
 
     except (OSError, ValueError) as error:
