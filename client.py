@@ -1,10 +1,13 @@
 import socket
 import argparse
 import time
+import json
 
 from collections import deque
+
 from protocol import MessageBuffer, BUFFER_SIZE, send_message
 from rtt import RTTEstimator, INITIAL_TIMEOUT_MS
+from session_stats import build_stats
 
 
 DEFAULT_HOST = "127.0.0.1"
@@ -12,6 +15,7 @@ DEFAULT_PORT = 5000
 DEFAULT_WINDOW = 4
 DEFAULT_TIMEOUT = INITIAL_TIMEOUT_MS / 1000
 DEFAULT_MAX_RETRIES = 3
+STATS_TIMEOUT = 5.0
 
 
 class TCPClient:
@@ -99,7 +103,6 @@ class TCPClient:
         timeout_ms = self.rtt_estimator.timeout_interval
         timeout = timeout_ms / 1000
 
-        # Keep send operations independent of receive deadlines.
         self.sock.settimeout(DEFAULT_TIMEOUT)
 
         sent_at = time.perf_counter()
@@ -171,7 +174,6 @@ class TCPClient:
 
         received_at = time.perf_counter()
 
-        # Process an expired deadline before accepting a response.
         if received_at >= request["deadline"]:
             self.check_timeouts()
 
@@ -181,8 +183,6 @@ class TCPClient:
 
             request = self.pending[sequence]
 
-        # Karn: only requests that were never retransmitted
-        # can provide valid RTT samples.
         if request["attempt"] == 1:
 
             sample_rtt = (
@@ -271,7 +271,6 @@ class TCPClient:
                     f"{self.rtt_estimator.timeout_interval:.2f} ms"
                 )
 
-            # max_retries excludes the initial transmission.
             if request["attempt"] >= self.max_retries + 1:
 
                 del self.pending[sequence]
@@ -336,7 +335,6 @@ class TCPClient:
 
         while next_sequence <= total_pings or self.pending:
 
-            # Process already buffered responses first.
             while self.messages:
                 self.process_response(
                     self.messages.popleft()
@@ -358,11 +356,92 @@ class TCPClient:
 
         self.print_summary(total_pings)
 
+    def get_stats(self, total_pings):
+        """Return the final session statistics."""
+
+        if self.pending:
+            raise ValueError("Session is not completed.")
+
+        if len(self.completed) + len(self.failed) != total_pings:
+            raise ValueError("Session statistics are incomplete.")
+
+        return build_stats(self, total_pings)
+
+    def send_stats(self, total_pings):
+        """Send final statistics and wait for confirmation."""
+
+        stats = self.get_stats(total_pings)
+
+        payload = json.dumps(
+            stats,
+            separators=(",", ":"),
+            allow_nan=False
+        )
+
+        self.sock.settimeout(STATS_TIMEOUT)
+
+        send_message(
+            self.sock,
+            f"STATS {payload}"
+        )
+
+        print("[STATS SENT] Waiting for confirmation...")
+
+        deadline = time.perf_counter() + STATS_TIMEOUT
+
+        while True:
+
+            if time.perf_counter() >= deadline:
+                raise TimeoutError("STATS confirmation timed out.")
+
+            while not self.messages:
+
+                remaining = deadline - time.perf_counter()
+
+                if remaining <= 0:
+                    raise TimeoutError(
+                        "STATS confirmation timed out."
+                    )
+
+                self.sock.settimeout(remaining)
+
+                data = self.sock.recv(BUFFER_SIZE)
+
+                if not data:
+                    raise ConnectionError(
+                        "Server disconnected before STATS_OK."
+                    )
+
+                self.messages.extend(
+                    self.buffer.feed(data)
+                )
+
+            response = self.messages.popleft()
+
+            if response is None:
+                continue
+
+            if response == f"STATS_OK {self.session_id}":
+
+                print("[STATS_OK] Session saved successfully.")
+
+                return
+
+            if response.startswith("ERROR "):
+                raise ValueError(response)
+
+            # Ignore delayed PONGs after the session ends.
+            print(f"[IGNORED] {response}")
+
     def print_summary(self, total_pings):
-        """Print session results."""
+        """Print the final session results."""
+
+        stats = self.get_stats(total_pings)
 
         print("\n--- Session Summary ---")
 
+        print(f"Client ID: {self.client_id}")
+        print(f"Session ID: {self.session_id}")
         print(f"Total requests: {total_pings}")
         print(f"Successful: {len(self.completed)}")
         print(f"Failed: {len(self.failed)}")
@@ -372,22 +451,27 @@ class TCPClient:
         print(f"Maximum pending: {self.max_pending}")
         print(f"Runtime: {self.total_runtime:.3f} s")
 
-        loss_rate = (
-            len(self.failed) / total_pings
-        ) * 100
+        print(
+            f"Packet loss rate: "
+            f"{stats['packet_loss_rate']:.2f}%"
+        )
 
-        print(f"Packet loss rate: {loss_rate:.2f}%")
+        metrics = [
+            ("Average RTT", "avg_rtt_ms"),
+            ("Minimum RTT", "min_rtt_ms"),
+            ("Maximum RTT", "max_rtt_ms"),
+            ("Jitter", "jitter_ms")
+        ]
 
-        if self.rtt_samples:
-            average = (
-                sum(self.rtt_samples.values())
-                / len(self.rtt_samples)
-            )
+        for label, field in metrics:
 
-            print(f"Average RTT: {average:.2f} ms")
+            value = stats[field]
 
-        else:
-            print("Average RTT: N/A")
+            if value is None:
+                print(f"{label}: N/A")
+
+            else:
+                print(f"{label}: {value:.2f} ms")
 
         self.print_rtt_status()
 
@@ -459,6 +543,7 @@ def main():
             )
 
             client.run(args.total_pings)
+            client.send_stats(args.total_pings)
 
     except (OSError, ValueError) as error:
         print(f"[CLIENT ERROR] {error}")

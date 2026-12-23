@@ -3,8 +3,16 @@ import threading
 import argparse
 import uuid
 import random
+import json
 
 from protocol import MessageBuffer, BUFFER_SIZE, send_message
+
+from session_stats import (
+    RESULTS_FILE,
+    initialize_csv,
+    validate_stats,
+    save_stats
+)
 
 
 DEFAULT_HOST = "127.0.0.1"
@@ -28,11 +36,9 @@ def process_ping(
 
     delay = random.uniform(min_delay, max_delay)
 
-    # Wait for the simulated delay or client disconnection.
     if stop_event.wait(delay / 1000):
         return
 
-    # Simulate application-level response loss.
     if random.random() < drop_rate:
         print(
             f"[DROPPED] Client: {client_id} | "
@@ -54,16 +60,20 @@ def handle_client(
     addr,
     min_delay=DEFAULT_MIN_DELAY,
     max_delay=DEFAULT_MAX_DELAY,
-    drop_rate=DEFAULT_DROP_RATE
+    drop_rate=DEFAULT_DROP_RATE,
+    results_file=RESULTS_FILE
 ):
     """Handle an individual client connection."""
 
     client_id = None
     session_id = None
+    stats_saved = False
+
     buffer = MessageBuffer()
 
     send_lock = threading.Lock()
     stop_event = threading.Event()
+
     workers = []
 
     def send_response(message):
@@ -91,6 +101,7 @@ def handle_client(
 
     try:
         while not stop_event.is_set():
+
             data = conn.recv(BUFFER_SIZE)
 
             if not data:
@@ -137,6 +148,10 @@ def handle_client(
 
                 elif command == "PING":
 
+                    if stats_saved:
+                        send_response("ERROR SESSION_COMPLETED")
+                        continue
+
                     if len(parts) != 3:
                         send_response("ERROR INVALID_PING")
                         continue
@@ -152,13 +167,11 @@ def handle_client(
                         send_response("ERROR INVALID_PING")
                         continue
 
-                    # Remove completed worker threads.
                     workers = [
                         worker for worker in workers
                         if worker.is_alive()
                     ]
 
-                    # Process each PING independently.
                     worker = threading.Thread(
                         target=process_ping,
                         args=(
@@ -177,6 +190,49 @@ def handle_client(
                     workers.append(worker)
                     worker.start()
 
+                elif command == "STATS":
+
+                    # Prevent duplicate session records.
+                    if stats_saved:
+                        send_response("ERROR DUPLICATE_STATS")
+                        continue
+
+                    try:
+                        payload = message.split(None, 1)[1]
+                        stats = json.loads(payload)
+
+                    except (IndexError, ValueError):
+                        send_response("ERROR INVALID_STATS")
+                        continue
+
+                    if not validate_stats(
+                        stats,
+                        client_id,
+                        session_id
+                    ):
+                        send_response("ERROR INVALID_STATS")
+                        continue
+
+                    try:
+                        save_stats(stats, results_file)
+
+                    except OSError as error:
+                        print(f"[CSV ERROR] {error}")
+
+                        send_response("ERROR STORAGE_FAILED")
+                        continue
+
+                    stats_saved = True
+
+                    send_response(
+                        f"STATS_OK {session_id}"
+                    )
+
+                    print(
+                        f"[STATS SAVED] Client: {client_id} | "
+                        f"Session: {session_id}"
+                    )
+
                 else:
                     send_response("ERROR UNKNOWN_COMMAND")
 
@@ -184,7 +240,6 @@ def handle_client(
         print(f"[CONNECTION ERROR] {addr}: {error}")
 
     finally:
-        # Cancel pending responses and release resources.
         stop_event.set()
 
         try:
@@ -212,6 +267,8 @@ def start_server(
 ):
     """Start the multi-threaded TCP server."""
 
+    initialize_csv()
+
     with socket.socket(
         socket.AF_INET,
         socket.SOCK_STREAM
@@ -229,6 +286,7 @@ def start_server(
         print(f"[SERVER] Listening on {host}:{port}")
         print(f"[CONFIG] Delay: {min_delay}-{max_delay} ms")
         print(f"[CONFIG] Drop rate: {drop_rate * 100:.1f}%")
+        print(f"[CSV] {RESULTS_FILE}")
 
         try:
             while True:
