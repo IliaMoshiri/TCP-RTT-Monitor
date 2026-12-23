@@ -65,9 +65,38 @@ def handle_client(conn, addr):
                 elif session_id is None:
                     send_message(conn, "ERROR HANDSHAKE_REQUIRED")
 
-                # Other commands will be implemented later.
+                # Handle PING requests.
+                elif command == "PING":
+
+                    if len(parts) != 3:
+                        send_message(conn, "ERROR INVALID_PING")
+                        continue
+
+                    try:
+                        sequence = int(parts[1])
+                        attempt = int(parts[2])
+
+                        if sequence < 1 or attempt < 1:
+                            raise ValueError
+
+                    except ValueError:
+                        send_message(conn, "ERROR INVALID_PING")
+                        continue
+
+                    send_message(
+                        conn,
+                        f"PONG {sequence} {attempt}"
+                    )
+
+                    print(
+                        f"[PING] Client: {client_id} | "
+                        f"Sequence: {sequence} | "
+                        f"Attempt: {attempt}"
+                    )
+
                 else:
                     send_message(conn, "ERROR UNKNOWN_COMMAND")
+
 
     except OSError as error:
         print(f"[CONNECTION ERROR] {addr}: {error}")

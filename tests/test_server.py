@@ -105,6 +105,45 @@ class TestServer(unittest.TestCase):
         self.assertTrue(first.startswith("WELCOME c1 "))
         self.assertEqual(second, "ERROR UNKNOWN_COMMAND")
 
+    def test_valid_ping(self):
+        self.request("HELLO c1")
+
+        self.assertEqual(
+            self.request("PING 1 1"),
+            "PONG 1 1"
+        )
+
+    def test_ping_attempt(self):
+        self.request("HELLO c1")
+
+        self.assertEqual(
+            self.request("PING 5 3"),
+            "PONG 5 3"
+        )
+
+    def test_invalid_ping_format(self):
+        self.request("HELLO c1")
+
+        self.assertEqual(
+            self.request("PING 1"),
+            "ERROR INVALID_PING"
+        )
+
+    def test_invalid_ping_values(self):
+        self.request("HELLO c1")
+
+        for message in [
+            "PING 0 1",
+            "PING 1 0",
+            "PING -1 1",
+            "PING abc 1"
+        ]:
+            self.assertEqual(
+                self.request(message),
+                "ERROR INVALID_PING"
+            )
+
+
 
 if __name__ == "__main__":
     unittest.main()
