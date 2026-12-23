@@ -28,6 +28,11 @@ class TestClient(unittest.TestCase):
             window_size=4
         )
 
+        # Isolate window tests from adaptive timeout changes.
+        self.client.rtt_estimator.get_timeout_seconds = (
+            lambda: 5.0
+        )
+
     def tearDown(self):
         self.client_sock.close()
         self.thread.join(timeout=2)
@@ -144,22 +149,62 @@ class TestClient(unittest.TestCase):
             self.assertGreaterEqual(rtt, 0)
 
     def test_timeout_with_dropped_responses(self):
+        del self.client.rtt_estimator.get_timeout_seconds
+
         self.client.handshake()
 
-        with patch("server.random.random", return_value=0), \
-             patch("client.DEFAULT_TIMEOUT", 0.1):
+        self.client.rtt_estimator.timeout_interval = 100
 
-            # Force responses to be dropped by the server.
-            with patch("server.process_ping", return_value=None):
-                self.client.send_ping(1)
-                self.client.send_ping(2)
+        with patch(
+            "server.process_ping",
+            return_value=None
+        ):
+            self.client.send_ping(1)
+            self.client.send_ping(2)
 
-                while self.client.pending:
-                    self.client.wait_for_response()
-                    self.client.check_timeouts()
+            while self.client.pending:
+                self.client.wait_for_response()
+                self.client.check_timeouts()
 
         self.assertEqual(self.client.failed, {1, 2})
         self.assertEqual(len(self.client.completed), 0)
+
+    def test_adaptive_timeout(self):
+        del self.client.rtt_estimator.get_timeout_seconds
+
+        self.client.handshake()
+
+        self.client.rtt_estimator.update(100)
+
+        self.client.send_ping(1)
+
+        self.assertAlmostEqual(
+            self.client.pending[1]["timeout"],
+            0.3
+        )
+
+    def test_timeout_snapshot(self):
+        del self.client.rtt_estimator.get_timeout_seconds
+
+        self.client.handshake()
+
+        self.client.rtt_estimator.update(100)
+        self.client.send_ping(1)
+
+        old_timeout = self.client.pending[1]["timeout"]
+
+        self.client.rtt_estimator.update(200)
+        self.client.send_ping(2)
+
+        self.assertEqual(
+            self.client.pending[1]["timeout"],
+            old_timeout
+        )
+
+        self.assertNotEqual(
+            self.client.pending[1]["timeout"],
+            self.client.pending[2]["timeout"]
+        )
 
 
 if __name__ == "__main__":

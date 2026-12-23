@@ -4,12 +4,13 @@ import time
 
 from collections import deque
 from protocol import MessageBuffer, BUFFER_SIZE, send_message
+from rtt import RTTEstimator, INITIAL_TIMEOUT_MS
 
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 5000
 DEFAULT_WINDOW = 4
-DEFAULT_TIMEOUT = 5.0
+DEFAULT_TIMEOUT = INITIAL_TIMEOUT_MS / 1000
 
 
 class TCPClient:
@@ -35,6 +36,8 @@ class TCPClient:
 
         self.max_pending = 0
         self.total_runtime = 0
+
+        self.rtt_estimator = RTTEstimator()
 
     def receive_message(self):
         """Receive one complete protocol message."""
@@ -80,12 +83,13 @@ class TCPClient:
         print(f"[WINDOW] {self.window_size}")
 
     def send_ping(self, sequence):
-        """Send a PING and register its pending state."""
+        """Send a PING using the current adaptive timeout."""
 
         if len(self.pending) >= self.window_size:
             raise ValueError("Transmission window is full.")
 
         attempt = 1
+        timeout = self.rtt_estimator.get_timeout_seconds()
         sent_at = time.perf_counter()
 
         send_message(
@@ -96,7 +100,8 @@ class TCPClient:
         self.pending[sequence] = {
             "attempt": attempt,
             "sent_at": sent_at,
-            "deadline": sent_at + DEFAULT_TIMEOUT
+            "timeout": timeout,
+            "deadline": sent_at + timeout
         }
 
         self.max_pending = max(
@@ -106,11 +111,12 @@ class TCPClient:
 
         print(
             f"[SENT] PING {sequence} {attempt} | "
+            f"Timeout: {timeout * 1000:.2f} ms | "
             f"Pending: {len(self.pending)}/{self.window_size}"
         )
 
     def process_response(self, response):
-        """Match a PONG with its pending request."""
+        """Process a PONG and update RTT estimates."""
 
         if response is None:
             print("[WARNING] Invalid encoding.")
@@ -149,19 +155,32 @@ class TCPClient:
             print(f"[LATE] {response}")
             return
 
-        rtt = (
+        sample_rtt = (
             received_at - request["sent_at"]
         ) * 1000
 
-        self.rtt_samples[sequence] = rtt
+        self.rtt_samples[sequence] = sample_rtt
+
+        self.rtt_estimator.update(sample_rtt)
+
         self.completed.add(sequence)
 
         del self.pending[sequence]
 
         print(
             f"[RECEIVED] {response} | "
-            f"RTT: {rtt:.2f} ms | "
+            f"SampleRTT: {sample_rtt:.2f} ms | "
             f"Pending: {len(self.pending)}/{self.window_size}"
+        )
+
+        print(
+            f"[RTT] "
+            f"EstimatedRTT: "
+            f"{self.rtt_estimator.estimated_rtt:.2f} ms | "
+            f"DevRTT: "
+            f"{self.rtt_estimator.dev_rtt:.2f} ms | "
+            f"TimeoutInterval: "
+            f"{self.rtt_estimator.timeout_interval:.2f} ms"
         )
 
     def check_timeouts(self):
@@ -184,23 +203,35 @@ class TCPClient:
     def wait_for_response(self):
         """Wait until a response or the nearest deadline."""
 
-        if not self.messages:
-            nearest_deadline = min(
-                request["deadline"]
-                for request in self.pending.values()
-            )
-
-            remaining = (
-                nearest_deadline - time.perf_counter()
-            )
-
-            if remaining <= 0:
-                return
-
-            self.sock.settimeout(remaining)
-
         try:
-            response = self.receive_message()
+            while not self.messages:
+
+                nearest_deadline = min(
+                    request["deadline"]
+                    for request in self.pending.values()
+                )
+
+                remaining = (
+                    nearest_deadline - time.perf_counter()
+                )
+
+                if remaining <= 0:
+                    return
+
+                self.sock.settimeout(remaining)
+
+                data = self.sock.recv(BUFFER_SIZE)
+
+                if not data:
+                    raise ConnectionError(
+                        "Server disconnected."
+                    )
+
+                self.messages.extend(
+                    self.buffer.feed(data)
+                )
+
+            response = self.messages.popleft()
             self.process_response(response)
 
         except socket.timeout:
@@ -218,7 +249,6 @@ class TCPClient:
 
             self.check_timeouts()
 
-            # Fill available window slots.
             while (
                 next_sequence <= total_pings
                 and len(self.pending) < self.window_size
@@ -226,7 +256,6 @@ class TCPClient:
                 self.send_ping(next_sequence)
                 next_sequence += 1
 
-            # Receive a response or wait for a timeout.
             if self.pending:
                 self.wait_for_response()
 
@@ -235,7 +264,7 @@ class TCPClient:
         self.print_summary(total_pings)
 
     def print_summary(self, total_pings):
-        """Print basic session results."""
+        """Print session results and RTT estimates."""
 
         print("\n--- Session Summary ---")
         print(f"Total requests: {total_pings}")
@@ -251,6 +280,23 @@ class TCPClient:
             )
 
             print(f"Average RTT: {average:.2f} ms")
+
+        if self.rtt_estimator.sample_count > 0:
+
+            print(
+                f"EstimatedRTT: "
+                f"{self.rtt_estimator.estimated_rtt:.2f} ms"
+            )
+
+            print(
+                f"DevRTT: "
+                f"{self.rtt_estimator.dev_rtt:.2f} ms"
+            )
+
+        print(
+            f"TimeoutInterval: "
+            f"{self.rtt_estimator.timeout_interval:.2f} ms"
+        )
 
 
 def main():
