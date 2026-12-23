@@ -2,25 +2,95 @@ import socket
 import threading
 import argparse
 import uuid
+import random
 
 from protocol import MessageBuffer, BUFFER_SIZE, send_message
 
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 5000
+DEFAULT_MIN_DELAY = 0
+DEFAULT_MAX_DELAY = 0
+DEFAULT_DROP_RATE = 0.0
 
 
-def handle_client(conn, addr):
+def process_ping(
+    sequence,
+    attempt,
+    client_id,
+    min_delay,
+    max_delay,
+    drop_rate,
+    send_response,
+    stop_event
+):
+    """Simulate network delay and response loss."""
+
+    delay = random.uniform(min_delay, max_delay)
+
+    # Wait for the simulated delay or client disconnection.
+    if stop_event.wait(delay / 1000):
+        return
+
+    # Simulate application-level response loss.
+    if random.random() < drop_rate:
+        print(
+            f"[DROPPED] Client: {client_id} | "
+            f"Sequence: {sequence} | Attempt: {attempt}"
+        )
+        return
+
+    if send_response(f"PONG {sequence} {attempt}"):
+        print(
+            f"[PONG] Client: {client_id} | "
+            f"Sequence: {sequence} | "
+            f"Attempt: {attempt} | "
+            f"Delay: {delay:.2f} ms"
+        )
+
+
+def handle_client(
+    conn,
+    addr,
+    min_delay=DEFAULT_MIN_DELAY,
+    max_delay=DEFAULT_MAX_DELAY,
+    drop_rate=DEFAULT_DROP_RATE
+):
     """Handle an individual client connection."""
 
     client_id = None
     session_id = None
     buffer = MessageBuffer()
 
+    send_lock = threading.Lock()
+    stop_event = threading.Event()
+    workers = []
+
+    def send_response(message):
+        """Send a response safely from any worker thread."""
+
+        with send_lock:
+            if stop_event.is_set():
+                return False
+
+            try:
+                send_message(conn, message)
+                return True
+
+            except OSError:
+                stop_event.set()
+
+                try:
+                    conn.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+                return False
+
     print(f"[CONNECTED] {addr}")
 
     try:
-        while True:
+        while not stop_event.is_set():
             data = conn.recv(BUFFER_SIZE)
 
             if not data:
@@ -30,29 +100,30 @@ def handle_client(conn, addr):
 
             for message in messages:
 
+                if stop_event.is_set():
+                    break
+
                 if message is None or not message.strip():
-                    send_message(conn, "ERROR INVALID_MESSAGE")
+                    send_response("ERROR INVALID_MESSAGE")
                     continue
 
                 parts = message.split()
                 command = parts[0]
 
-                # Handle the application-level handshake.
                 if command == "HELLO":
 
                     if len(parts) != 2:
-                        send_message(conn, "ERROR INVALID_HELLO")
+                        send_response("ERROR INVALID_HELLO")
                         continue
 
                     if session_id is not None:
-                        send_message(conn, "ERROR ALREADY_CONNECTED")
+                        send_response("ERROR ALREADY_CONNECTED")
                         continue
 
                     client_id = parts[1]
                     session_id = uuid.uuid4().hex
 
-                    send_message(
-                        conn,
+                    send_response(
                         f"WELCOME {client_id} {session_id}"
                     )
 
@@ -61,15 +132,13 @@ def handle_client(conn, addr):
                         f"Session: {session_id}"
                     )
 
-                # Reject requests before the handshake.
                 elif session_id is None:
-                    send_message(conn, "ERROR HANDSHAKE_REQUIRED")
+                    send_response("ERROR HANDSHAKE_REQUIRED")
 
-                # Handle PING requests.
                 elif command == "PING":
 
                     if len(parts) != 3:
-                        send_message(conn, "ERROR INVALID_PING")
+                        send_response("ERROR INVALID_PING")
                         continue
 
                     try:
@@ -80,28 +149,52 @@ def handle_client(conn, addr):
                             raise ValueError
 
                     except ValueError:
-                        send_message(conn, "ERROR INVALID_PING")
+                        send_response("ERROR INVALID_PING")
                         continue
 
-                    send_message(
-                        conn,
-                        f"PONG {sequence} {attempt}"
+                    # Remove completed worker threads.
+                    workers = [
+                        worker for worker in workers
+                        if worker.is_alive()
+                    ]
+
+                    # Process each PING independently.
+                    worker = threading.Thread(
+                        target=process_ping,
+                        args=(
+                            sequence,
+                            attempt,
+                            client_id,
+                            min_delay,
+                            max_delay,
+                            drop_rate,
+                            send_response,
+                            stop_event
+                        ),
+                        daemon=True
                     )
 
-                    print(
-                        f"[PING] Client: {client_id} | "
-                        f"Sequence: {sequence} | "
-                        f"Attempt: {attempt}"
-                    )
+                    workers.append(worker)
+                    worker.start()
 
                 else:
-                    send_message(conn, "ERROR UNKNOWN_COMMAND")
-
+                    send_response("ERROR UNKNOWN_COMMAND")
 
     except OSError as error:
         print(f"[CONNECTION ERROR] {addr}: {error}")
 
     finally:
+        # Cancel pending responses and release resources.
+        stop_event.set()
+
+        try:
+            conn.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+        for worker in workers:
+            worker.join()
+
         conn.close()
 
         print(
@@ -110,7 +203,13 @@ def handle_client(conn, addr):
         )
 
 
-def start_server(host, port):
+def start_server(
+    host,
+    port,
+    min_delay,
+    max_delay,
+    drop_rate
+):
     """Start the multi-threaded TCP server."""
 
     with socket.socket(
@@ -128,6 +227,8 @@ def start_server(host, port):
         server_socket.listen()
 
         print(f"[SERVER] Listening on {host}:{port}")
+        print(f"[CONFIG] Delay: {min_delay}-{max_delay} ms")
+        print(f"[CONFIG] Drop rate: {drop_rate * 100:.1f}%")
 
         try:
             while True:
@@ -135,7 +236,13 @@ def start_server(host, port):
 
                 client_thread = threading.Thread(
                     target=handle_client,
-                    args=(conn, addr),
+                    args=(
+                        conn,
+                        addr,
+                        min_delay,
+                        max_delay,
+                        drop_rate
+                    ),
                     daemon=True
                 )
 
@@ -146,8 +253,6 @@ def start_server(host, port):
 
 
 def main():
-    """Parse command-line arguments and start the server."""
-
     parser = argparse.ArgumentParser(
         description="TCP RTT Monitor Server"
     )
@@ -163,13 +268,43 @@ def main():
         default=DEFAULT_PORT
     )
 
+    parser.add_argument(
+        "--min-delay",
+        type=float,
+        default=DEFAULT_MIN_DELAY
+    )
+
+    parser.add_argument(
+        "--max-delay",
+        type=float,
+        default=DEFAULT_MAX_DELAY
+    )
+
+    parser.add_argument(
+        "--drop-rate",
+        type=float,
+        default=DEFAULT_DROP_RATE
+    )
+
     args = parser.parse_args()
 
     if not 1 <= args.port <= 65535:
         parser.error("Port must be between 1 and 65535.")
 
+    if not 0 <= args.min_delay <= args.max_delay < float("inf"):
+        parser.error("Invalid delay range.")
+
+    if not 0 <= args.drop_rate <= 1:
+        parser.error("Drop rate must be between 0 and 1.")
+
     try:
-        start_server(args.host, args.port)
+        start_server(
+            args.host,
+            args.port,
+            args.min_delay,
+            args.max_delay,
+            args.drop_rate
+        )
 
     except OSError as error:
         print(f"[SERVER ERROR] {error}")
