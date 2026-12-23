@@ -254,4 +254,4 @@ TCP-RTT-Monitor/
 
 ---
 
-**TCP RTT Monitor** · Computer Networks · Programming Assignment 1
+**TCP RTT Monitor** · Computer Networks
