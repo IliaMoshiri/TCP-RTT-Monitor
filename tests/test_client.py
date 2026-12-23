@@ -25,17 +25,30 @@ class TestClient(unittest.TestCase):
         self.client = TCPClient(
             self.client_sock,
             "c1",
-            window_size=4
-        )
-
-        # Isolate window tests from adaptive timeout changes.
-        self.client.rtt_estimator.get_timeout_seconds = (
-            lambda: 5.0
+            window_size=4,
+            max_retries=3
         )
 
     def tearDown(self):
         self.client_sock.close()
         self.thread.join(timeout=2)
+
+    def run_without_adaptive_timeout(self, total_pings):
+        """Isolate window tests from timing variations."""
+
+        original_update = self.client.rtt_estimator.update
+
+        def update(sample):
+            original_update(sample)
+
+            self.client.rtt_estimator.timeout_interval = 5000
+
+        with patch.object(
+            self.client.rtt_estimator,
+            "update",
+            side_effect=update
+        ):
+            self.client.run(total_pings)
 
     def test_handshake(self):
         self.client.handshake()
@@ -56,7 +69,7 @@ class TestClient(unittest.TestCase):
         self.assertNotIn(1, self.client.pending)
 
     def test_full_session(self):
-        self.client.run(20)
+        self.run_without_adaptive_timeout(20)
 
         self.assertEqual(len(self.client.completed), 20)
         self.assertEqual(len(self.client.failed), 0)
@@ -80,13 +93,14 @@ class TestClient(unittest.TestCase):
         )
 
     def test_window_limit(self):
-        self.client.run(20)
+        self.run_without_adaptive_timeout(20)
 
         self.assertEqual(self.client.max_pending, 4)
 
     def test_window_size_one(self):
         self.client.window_size = 1
-        self.client.run(20)
+
+        self.run_without_adaptive_timeout(20)
 
         self.assertEqual(self.client.max_pending, 1)
         self.assertEqual(len(self.client.completed), 20)
@@ -136,12 +150,16 @@ class TestClient(unittest.TestCase):
 
         self.client.check_timeouts()
 
-        self.assertIn(1, self.client.failed)
-        self.assertNotIn(1, self.client.pending)
-        self.assertIn(2, self.client.pending)
+        self.assertEqual(
+            self.client.pending[1]["attempt"], 2
+        )
+
+        self.assertEqual(
+            self.client.pending[2]["attempt"], 1
+        )
 
     def test_rtt_samples(self):
-        self.client.run(20)
+        self.run_without_adaptive_timeout(20)
 
         self.assertEqual(len(self.client.rtt_samples), 20)
 
@@ -149,10 +167,9 @@ class TestClient(unittest.TestCase):
             self.assertGreaterEqual(rtt, 0)
 
     def test_timeout_with_dropped_responses(self):
-        del self.client.rtt_estimator.get_timeout_seconds
-
         self.client.handshake()
 
+        self.client.max_retries = 0
         self.client.rtt_estimator.timeout_interval = 100
 
         with patch(
@@ -170,8 +187,6 @@ class TestClient(unittest.TestCase):
         self.assertEqual(len(self.client.completed), 0)
 
     def test_adaptive_timeout(self):
-        del self.client.rtt_estimator.get_timeout_seconds
-
         self.client.handshake()
 
         self.client.rtt_estimator.update(100)
@@ -184,8 +199,6 @@ class TestClient(unittest.TestCase):
         )
 
     def test_timeout_snapshot(self):
-        del self.client.rtt_estimator.get_timeout_seconds
-
         self.client.handshake()
 
         self.client.rtt_estimator.update(100)
@@ -204,6 +217,148 @@ class TestClient(unittest.TestCase):
         self.assertNotEqual(
             self.client.pending[1]["timeout"],
             self.client.pending[2]["timeout"]
+        )
+
+    def test_retransmission(self):
+        self.client.handshake()
+
+        self.client.send_ping(1)
+
+        self.client.pending[1]["deadline"] = 0
+
+        self.client.check_timeouts()
+
+        self.assertEqual(
+            self.client.pending[1]["attempt"], 2
+        )
+
+        self.assertEqual(self.client.total_attempts, 2)
+        self.assertEqual(self.client.retransmissions, 1)
+
+    def test_max_retries(self):
+        self.client.handshake()
+
+        self.client.max_retries = 2
+
+        self.client.send_ping(1)
+
+        for _ in range(3):
+            self.client.pending[1]["deadline"] = 0
+
+            self.client.check_timeouts()
+
+        self.assertIn(1, self.client.failed)
+        self.assertNotIn(1, self.client.pending)
+
+        self.assertEqual(self.client.total_attempts, 3)
+        self.assertEqual(self.client.retransmissions, 2)
+
+    def test_karn_algorithm(self):
+        self.client.handshake()
+
+        self.client.send_ping(1)
+
+        self.client.pending[1]["deadline"] = 0
+
+        self.client.check_timeouts()
+
+        self.client.process_response("PONG 1 2")
+
+        self.assertIn(1, self.client.completed)
+
+        self.assertNotIn(1, self.client.rtt_samples)
+
+        self.assertEqual(
+            self.client.rtt_estimator.sample_count,
+            0
+        )
+
+    def test_late_response(self):
+        self.client.handshake()
+
+        self.client.send_ping(1)
+
+        self.client.pending[1]["deadline"] = 0
+
+        self.client.check_timeouts()
+
+        self.client.process_response("PONG 1 1")
+
+        self.assertIn(1, self.client.completed)
+
+        self.assertNotIn(1, self.client.rtt_samples)
+
+        self.assertNotIn(1, self.client.pending)
+
+    def test_response_after_final_failure(self):
+        self.client.handshake()
+
+        self.client.max_retries = 0
+
+        self.client.send_ping(1)
+
+        self.client.pending[1]["deadline"] = 0
+
+        self.client.check_timeouts()
+
+        self.client.process_response("PONG 1 1")
+
+        self.assertIn(1, self.client.failed)
+
+        self.assertNotIn(1, self.client.completed)
+
+    def test_shared_timeout_backoff(self):
+        self.client.handshake()
+
+        self.client.send_ping(1)
+        self.client.send_ping(2)
+
+        self.client.pending[1]["deadline"] = 0
+        self.client.pending[2]["deadline"] = 0
+
+        self.client.check_timeouts()
+
+        self.assertEqual(
+            self.client.rtt_estimator.timeout_interval,
+            2000
+        )
+
+        self.assertEqual(
+            self.client.pending[1]["attempt"], 2
+        )
+
+        self.assertEqual(
+            self.client.pending[2]["attempt"], 2
+        )
+
+    def test_duplicate_after_retransmission(self):
+        self.client.handshake()
+
+        self.client.send_ping(1)
+
+        self.client.pending[1]["deadline"] = 0
+
+        self.client.check_timeouts()
+
+        self.client.process_response("PONG 1 1")
+        self.client.process_response("PONG 1 2")
+
+        self.assertEqual(len(self.client.completed), 1)
+
+        self.assertEqual(len(self.client.rtt_samples), 0)
+
+    def test_retransmission_timeout_snapshot(self):
+        self.client.handshake()
+
+        self.client.send_ping(1)
+
+        self.client.pending[1]["deadline"] = 0
+
+        self.client.check_timeouts()
+
+        self.assertEqual(
+            self.client.pending[1]["timeout"],
+            2.0
         )
 
 

@@ -11,6 +11,7 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 5000
 DEFAULT_WINDOW = 4
 DEFAULT_TIMEOUT = INITIAL_TIMEOUT_MS / 1000
+DEFAULT_MAX_RETRIES = 3
 
 
 class TCPClient:
@@ -19,11 +20,13 @@ class TCPClient:
         self,
         sock,
         client_id,
-        window_size=DEFAULT_WINDOW
+        window_size=DEFAULT_WINDOW,
+        max_retries=DEFAULT_MAX_RETRIES
     ):
         self.sock = sock
         self.client_id = client_id
         self.window_size = window_size
+        self.max_retries = max_retries
         self.session_id = None
 
         self.buffer = MessageBuffer()
@@ -36,6 +39,9 @@ class TCPClient:
 
         self.max_pending = 0
         self.total_runtime = 0
+
+        self.total_attempts = 0
+        self.retransmissions = 0
 
         self.rtt_estimator = RTTEstimator()
 
@@ -81,15 +87,21 @@ class TCPClient:
         print(f"[CONNECTED] Client: {self.client_id}")
         print(f"[SESSION] {self.session_id}")
         print(f"[WINDOW] {self.window_size}")
+        print(f"[MAX RETRIES] {self.max_retries}")
 
-    def send_ping(self, sequence):
-        """Send a PING using the current adaptive timeout."""
+    def send_ping(self, sequence, attempt=1):
+        """Send a new or retransmitted PING."""
 
-        if len(self.pending) >= self.window_size:
-            raise ValueError("Transmission window is full.")
+        if attempt == 1:
+            if len(self.pending) >= self.window_size:
+                raise ValueError("Transmission window is full.")
 
-        attempt = 1
-        timeout = self.rtt_estimator.get_timeout_seconds()
+        timeout_ms = self.rtt_estimator.timeout_interval
+        timeout = timeout_ms / 1000
+
+        # Keep send operations independent of receive deadlines.
+        self.sock.settimeout(DEFAULT_TIMEOUT)
+
         sent_at = time.perf_counter()
 
         send_message(
@@ -101,22 +113,30 @@ class TCPClient:
             "attempt": attempt,
             "sent_at": sent_at,
             "timeout": timeout,
+            "timeout_ms": timeout_ms,
             "deadline": sent_at + timeout
         }
+
+        self.total_attempts += 1
+
+        if attempt > 1:
+            self.retransmissions += 1
 
         self.max_pending = max(
             self.max_pending,
             len(self.pending)
         )
 
+        status = "RETRANSMIT" if attempt > 1 else "SENT"
+
         print(
-            f"[SENT] PING {sequence} {attempt} | "
-            f"Timeout: {timeout * 1000:.2f} ms | "
+            f"[{status}] PING {sequence} {attempt} | "
+            f"Timeout: {timeout_ms:.2f} ms | "
             f"Pending: {len(self.pending)}/{self.window_size}"
         )
 
     def process_response(self, response):
-        """Process a PONG and update RTT estimates."""
+        """Process a PONG and apply Karn's algorithm."""
 
         if response is None:
             print("[WARNING] Invalid encoding.")
@@ -145,46 +165,84 @@ class TCPClient:
 
         request = self.pending[sequence]
 
-        if attempt != request["attempt"]:
+        if not 1 <= attempt <= request["attempt"]:
             print(f"[IGNORED] {response}")
             return
 
         received_at = time.perf_counter()
 
+        # Process an expired deadline before accepting a response.
         if received_at >= request["deadline"]:
-            print(f"[LATE] {response}")
-            return
+            self.check_timeouts()
 
-        sample_rtt = (
-            received_at - request["sent_at"]
-        ) * 1000
+            if sequence not in self.pending:
+                print(f"[IGNORED] {response}")
+                return
 
-        self.rtt_samples[sequence] = sample_rtt
+            request = self.pending[sequence]
 
-        self.rtt_estimator.update(sample_rtt)
+        # Karn: only requests that were never retransmitted
+        # can provide valid RTT samples.
+        if request["attempt"] == 1:
+
+            sample_rtt = (
+                received_at - request["sent_at"]
+            ) * 1000
+
+            self.rtt_samples[sequence] = sample_rtt
+
+            self.rtt_estimator.update(sample_rtt)
+
+            print(
+                f"[RECEIVED] {response} | "
+                f"SampleRTT: {sample_rtt:.2f} ms"
+            )
+
+        else:
+            if attempt < request["attempt"]:
+                print(f"[LATE RESPONSE] {response}")
+            else:
+                print(f"[RECEIVED] {response}")
+
+            print("[KARN] RTT sample ignored.")
 
         self.completed.add(sequence)
 
         del self.pending[sequence]
 
-        print(
-            f"[RECEIVED] {response} | "
-            f"SampleRTT: {sample_rtt:.2f} ms | "
-            f"Pending: {len(self.pending)}/{self.window_size}"
-        )
+        self.print_rtt_status()
 
         print(
-            f"[RTT] "
-            f"EstimatedRTT: "
-            f"{self.rtt_estimator.estimated_rtt:.2f} ms | "
-            f"DevRTT: "
-            f"{self.rtt_estimator.dev_rtt:.2f} ms | "
-            f"TimeoutInterval: "
-            f"{self.rtt_estimator.timeout_interval:.2f} ms"
+            f"[PENDING] "
+            f"{len(self.pending)}/{self.window_size}"
         )
+
+    def print_rtt_status(self):
+        """Display current RTT estimates."""
+
+        estimator = self.rtt_estimator
+
+        if estimator.sample_count > 0:
+            print(
+                f"[RTT] "
+                f"EstimatedRTT: "
+                f"{estimator.estimated_rtt:.2f} ms | "
+                f"DevRTT: "
+                f"{estimator.dev_rtt:.2f} ms | "
+                f"TimeoutInterval: "
+                f"{estimator.timeout_interval:.2f} ms"
+            )
+
+        else:
+            print(
+                f"[RTT] EstimatedRTT: N/A | "
+                f"DevRTT: N/A | "
+                f"TimeoutInterval: "
+                f"{estimator.timeout_interval:.2f} ms"
+            )
 
     def check_timeouts(self):
-        """Finalize requests whose deadlines have expired."""
+        """Handle expired requests independently."""
 
         now = time.perf_counter()
 
@@ -195,10 +253,40 @@ class TCPClient:
         ]
 
         for sequence in expired:
-            del self.pending[sequence]
-            self.failed.add(sequence)
 
-            print(f"[TIMEOUT] PING {sequence}")
+            request = self.pending[sequence]
+
+            print(
+                f"[TIMEOUT] PING {sequence} "
+                f"{request['attempt']}"
+            )
+
+            changed = self.rtt_estimator.backoff(
+                request["timeout_ms"]
+            )
+
+            if changed:
+                print(
+                    f"[BACKOFF] TimeoutInterval: "
+                    f"{self.rtt_estimator.timeout_interval:.2f} ms"
+                )
+
+            # max_retries excludes the initial transmission.
+            if request["attempt"] >= self.max_retries + 1:
+
+                del self.pending[sequence]
+                self.failed.add(sequence)
+
+                print(
+                    f"[FAILED] PING {sequence} | "
+                    f"Attempts: {request['attempt']}"
+                )
+
+            else:
+                self.send_ping(
+                    sequence,
+                    request["attempt"] + 1
+                )
 
     def wait_for_response(self):
         """Wait until a response or the nearest deadline."""
@@ -232,13 +320,14 @@ class TCPClient:
                 )
 
             response = self.messages.popleft()
+
             self.process_response(response)
 
         except socket.timeout:
             pass
 
     def run(self, total_pings):
-        """Execute a window-based ping-pong session."""
+        """Execute a window-based session with retransmissions."""
 
         self.handshake()
 
@@ -246,6 +335,12 @@ class TCPClient:
         next_sequence = 1
 
         while next_sequence <= total_pings or self.pending:
+
+            # Process already buffered responses first.
+            while self.messages:
+                self.process_response(
+                    self.messages.popleft()
+                )
 
             self.check_timeouts()
 
@@ -264,14 +359,24 @@ class TCPClient:
         self.print_summary(total_pings)
 
     def print_summary(self, total_pings):
-        """Print session results and RTT estimates."""
+        """Print session results."""
 
         print("\n--- Session Summary ---")
+
         print(f"Total requests: {total_pings}")
         print(f"Successful: {len(self.completed)}")
         print(f"Failed: {len(self.failed)}")
+        print(f"Total attempts: {self.total_attempts}")
+        print(f"Retransmissions: {self.retransmissions}")
+        print(f"Valid RTT samples: {len(self.rtt_samples)}")
         print(f"Maximum pending: {self.max_pending}")
         print(f"Runtime: {self.total_runtime:.3f} s")
+
+        loss_rate = (
+            len(self.failed) / total_pings
+        ) * 100
+
+        print(f"Packet loss rate: {loss_rate:.2f}%")
 
         if self.rtt_samples:
             average = (
@@ -281,22 +386,10 @@ class TCPClient:
 
             print(f"Average RTT: {average:.2f} ms")
 
-        if self.rtt_estimator.sample_count > 0:
+        else:
+            print("Average RTT: N/A")
 
-            print(
-                f"EstimatedRTT: "
-                f"{self.rtt_estimator.estimated_rtt:.2f} ms"
-            )
-
-            print(
-                f"DevRTT: "
-                f"{self.rtt_estimator.dev_rtt:.2f} ms"
-            )
-
-        print(
-            f"TimeoutInterval: "
-            f"{self.rtt_estimator.timeout_interval:.2f} ms"
-        )
+        self.print_rtt_status()
 
 
 def main():
@@ -324,6 +417,12 @@ def main():
         default=DEFAULT_WINDOW
     )
 
+    parser.add_argument(
+        "--max-retries",
+        type=int,
+        default=DEFAULT_MAX_RETRIES
+    )
+
     args = parser.parse_args()
 
     if not args.client_id or any(
@@ -336,6 +435,9 @@ def main():
 
     if args.window < 1:
         parser.error("Window size must be at least 1.")
+
+    if args.max_retries < 0:
+        parser.error("Max retries cannot be negative.")
 
     if not 1 <= args.port <= 65535:
         parser.error("Port must be between 1 and 65535.")
@@ -352,7 +454,8 @@ def main():
             client = TCPClient(
                 sock,
                 args.client_id,
-                args.window
+                args.window,
+                args.max_retries
             )
 
             client.run(args.total_pings)

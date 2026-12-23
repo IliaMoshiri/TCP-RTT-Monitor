@@ -96,6 +96,47 @@ class TestRTTEstimator(unittest.TestCase):
             self.estimator.sample_count, 3
         )
 
+    def test_backoff(self):
+        self.estimator.backoff(1000)
+
+        self.assertEqual(
+            self.estimator.timeout_interval,
+            2000
+        )
+
+    def test_duplicate_backoff(self):
+        self.estimator.backoff(1000)
+        self.estimator.backoff(1000)
+
+        self.assertEqual(
+            self.estimator.timeout_interval,
+            2000
+        )
+
+    def test_multiple_backoffs(self):
+        self.estimator.backoff(1000)
+        self.estimator.backoff(2000)
+
+        self.assertEqual(
+            self.estimator.timeout_interval,
+            4000
+        )
+
+    def test_backoff_reset(self):
+        self.estimator.backoff(1000)
+
+        self.estimator.update(100)
+
+        self.assertAlmostEqual(
+            self.estimator.timeout_interval,
+            300
+        )
+
+        self.assertEqual(
+            len(self.estimator.backed_off_timeouts),
+            0
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

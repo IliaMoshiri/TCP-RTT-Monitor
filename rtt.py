@@ -12,6 +12,8 @@ class RTTEstimator:
         self.timeout_interval = INITIAL_TIMEOUT_MS
         self.sample_count = 0
 
+        self.backed_off_timeouts = set()
+
     def update(self, sample_rtt):
         """Update estimates using a valid RTT sample."""
 
@@ -40,6 +42,21 @@ class RTTEstimator:
         )
 
         self.sample_count += 1
+
+        # A fresh RTT sample resets the backoff state.
+        self.backed_off_timeouts.clear()
+
+    def backoff(self, expired_timeout_ms):
+        """Double the timeout once for each expired value."""
+
+        if expired_timeout_ms in self.backed_off_timeouts:
+            return False
+
+        self.backed_off_timeouts.add(expired_timeout_ms)
+
+        self.timeout_interval *= 2
+
+        return True
 
     def get_timeout_seconds(self):
         """Convert milliseconds to seconds."""
